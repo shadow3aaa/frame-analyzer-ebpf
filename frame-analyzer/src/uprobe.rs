@@ -21,8 +21,12 @@ use aya::{
     maps::{MapData, RingBuf},
     programs::UProbe,
 };
+use frame_analyzer_ebpf_common::SURFACE_QUEUE_BUFFER_SYMBOLS;
 
-use crate::{ebpf::load_bpf, error::Result};
+use crate::{
+    ebpf::load_bpf,
+    error::{AnalyzerError, Result},
+};
 
 pub struct UprobeHandler {
     bpf: Ebpf,
@@ -30,8 +34,12 @@ pub struct UprobeHandler {
 
 impl Drop for UprobeHandler {
     fn drop(&mut self) {
-        if let Ok(program) = self.get_program() {
-            let _ = program.unload();
+        for name in ["frame_analyzer_ebpf", "frame_analyzer_ebpf_hook"] {
+            let program: std::result::Result<&mut UProbe, _> =
+                self.bpf.program_mut(name).unwrap().try_into();
+            if let Ok(program) = program {
+                let _ = program.unload();
+            }
         }
     }
 }
@@ -40,36 +48,39 @@ impl UprobeHandler {
     pub fn attach_app(pid: i32) -> Result<Self> {
         let mut bpf = load_bpf()?;
 
-        let program: &mut UProbe = bpf.program_mut("frame_analyzer_ebpf").unwrap().try_into()?;
-        program.load()?;
-        program.attach(
-            Some("_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi"),
-            0,
-            "/system/lib64/libgui.so",
-            Some(pid),
-        ).or_else(|_e1| {
-            program.attach(
-                Some("_ZN7android7Surface11queueBufferEP19ANativeWindowBufferiPNS_24SurfaceQueueBufferOutputE"),
-                0,
-                "/system/lib64/libgui.so",
-                Some(pid),
-            )
-        })?;
-
-        Ok(Self { bpf })
+        let mut last_error = None;
+        let mut loaded = [false; 2];
+        let mut load_failed = [false; 2];
+        for symbol in SURFACE_QUEUE_BUFFER_SYMBOLS {
+            let hook = symbol.buffer_arg == 1;
+            let slot = usize::from(hook);
+            if load_failed[slot] {
+                continue;
+            }
+            let program_name = if hook {
+                "frame_analyzer_ebpf_hook"
+            } else {
+                "frame_analyzer_ebpf"
+            };
+            let program: &mut UProbe = bpf.program_mut(program_name).unwrap().try_into()?;
+            if !loaded[slot] {
+                if let Err(error) = program.load() {
+                    last_error = Some(error);
+                    load_failed[slot] = true;
+                    continue;
+                }
+                loaded[slot] = true;
+            }
+            match program.attach(Some(symbol.name), 0, "/system/lib64/libgui.so", Some(pid)) {
+                Ok(_) => return Ok(Self { bpf }),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.ok_or(AnalyzerError::AppNotFound)?.into())
     }
 
     pub fn ring(&mut self) -> Result<RingBuf<&mut MapData>> {
         let ring: RingBuf<&mut MapData> = RingBuf::try_from(self.bpf.map_mut("RING_BUF").unwrap())?;
         Ok(ring)
-    }
-
-    fn get_program(&mut self) -> Result<&mut UProbe> {
-        let program: &mut UProbe = self
-            .bpf
-            .program_mut("frame_analyzer_ebpf")
-            .unwrap()
-            .try_into()?;
-        Ok(program)
     }
 }

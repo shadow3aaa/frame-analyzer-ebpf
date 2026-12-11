@@ -27,22 +27,31 @@ use aya_ebpf::{
 };
 
 use frame_analyzer_ebpf_common::FrameSignal;
+use frame_analyzer_ebpf_common::SURFACE_QUEUE_BUFFER_SYMBOLS;
 
 #[map]
 static RING_BUF: RingBuf = RingBuf::with_byte_size(0x1000, 0);
 
 #[uprobe]
 pub fn frame_analyzer_ebpf(ctx: ProbeContext) -> u32 {
-    match try_frame_analyzer_ebpf(ctx) {
+    match try_frame_analyzer_ebpf(ctx, SURFACE_QUEUE_BUFFER_SYMBOLS[0].buffer_arg) {
         Ok(ret) => ret,
         Err(ret) => ret,
     }
 }
 
-fn try_frame_analyzer_ebpf(ctx: ProbeContext) -> Result<u32, u32> {
+#[uprobe]
+pub fn frame_analyzer_ebpf_hook(ctx: ProbeContext) -> u32 {
+    match try_frame_analyzer_ebpf(ctx, SURFACE_QUEUE_BUFFER_SYMBOLS[2].buffer_arg) {
+        Ok(ret) => ret,
+        Err(ret) => ret,
+    }
+}
+
+fn try_frame_analyzer_ebpf(ctx: ProbeContext, buffer_arg: usize) -> Result<u32, u32> {
     if let Some(mut entry) = RING_BUF.reserve::<FrameSignal>(0) {
         let ktime_ns = unsafe { bpf_ktime_get_ns() };
-        entry.write(FrameSignal::new(ktime_ns, ctx.arg::<usize>(0).unwrap()));
+        entry.write(FrameSignal::new(ktime_ns, ctx.arg::<usize>(buffer_arg).unwrap()));
         entry.submit(0);
     }
 
